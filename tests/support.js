@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGateway } from '../src/gateway.js';
 import { statementDigest } from '../src/wire/envelope.js';
+import { readRegistry } from '../src/wire/registry.js';
 import { ROUTE_EPOCH, SHIPMENT, syntheticRoute } from '../samples/route.js';
 
 export function setup(t, options = {}) {
@@ -13,7 +14,8 @@ export function setup(t, options = {}) {
   let now = ROUTE_EPOCH + 400_000;
   const clock = () => now;
   const database = join(folder, 'ledger.sqlite');
-  let gateway = createGateway({ config: scenario.config, database, clock });
+  const fingerprint = readRegistry(scenario.config).fingerprint;
+  let gateway = createGateway({ config: scenario.config, database, clock, receiptKey: scenario.receiptKey });
   t.after(() => {
     gateway?.close();
     rmSync(folder, { recursive: true, force: true });
@@ -22,12 +24,24 @@ export function setup(t, options = {}) {
     ...scenario,
     get gateway() { return gateway; },
     database,
+    fingerprint,
     clock,
     advance: (ms) => { now += ms; },
     restart(config = scenario.config) {
       gateway?.close();
       gateway = undefined;
-      gateway = createGateway({ config, database, clock });
+      gateway = createGateway({ config, database, clock, receiptKey: scenario.receiptKey });
+    },
+    failover() {
+      gateway.checkpoint();
+      const standbyDatabase = join(folder, 'standby.sqlite');
+      copyFileSync(database, standbyDatabase);
+      const standby = createGateway({ config: scenario.config, database: standbyDatabase, clock, receiptKey: scenario.standbyKey });
+      t.after(() => standby.close());
+      return standby;
+    },
+    takeoverCertificate(generation, authorizedAt, receiptPublicKey = scenario.standbyPublicKey) {
+      return scenario.takeoverCertificate(fingerprint, generation, authorizedAt, receiptPublicKey);
     },
     west: scenario.config.shipments[0].legs[0],
     east: scenario.config.shipments[0].legs[1],

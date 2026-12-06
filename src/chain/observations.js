@@ -74,20 +74,23 @@ export function evaluateLeg(ledger, shipment, leg) {
   const samples = ledger.canonicalThrough(shipment.id, leg.id, 0, MAX_SAMPLES - 1);
   const review = ledger.review(shipment.id, leg.id);
   const quarantined = ledger.quarantine(shipment.id, leg.id);
-  return evaluateEvidence(shipment.policy, leg, { seal, samples, review, quarantined });
+  const unrestored = ledger.unrestoredIntake(shipment.id, leg.id);
+  return evaluateEvidence(shipment.policy, leg, { seal, samples, review, quarantined, unrestored });
 }
 
-export function evaluateEvidence(policy, leg, { seal, samples, review, quarantined }) {
-  const declaredCount = sealCount(seal);
+export function evaluateEvidence(policy, leg, { seal, samples, review, quarantined, unrestored = [] }) {
+  const unrestoredSeal = unrestored.find((mark) => mark.slot === SEAL_SLOT) ?? null;
+  const declaredCount = sealCount(seal) ?? unrestoredSeal?.declared_count ?? null;
   const missing = declaredCount === null ? [] : missingRanges(declaredCount, samples);
-  const complete = declaredCount !== null && !missing.length && samples.length === declaredCount;
+  const complete = Boolean(seal) && declaredCount !== null && !missing.length && samples.length === declaredCount;
   const declaredManifest = seal ? JSON.parse(seal.wire).statement.payload.manifest : null;
   const actualManifest = complete ? manifestDigest(samples.map((sample) => sample.digest)) : null;
   const manifestMatches = complete ? actualManifest === declaredManifest : null;
   const conditions = complete && manifestMatches ? summarizeConditions(leg, policy, samples) : null;
   const reasons = [];
   if (quarantined) reasons.push(quarantined.code);
-  if (!seal) reasons.push('awaiting_seal');
+  if (unrestored.length) reasons.push('evidence_unrestored');
+  if (!seal && !unrestoredSeal) reasons.push('awaiting_seal');
   if (seal && !complete) reasons.push('awaiting_samples');
   if (manifestMatches === false) reasons.push('manifest_mismatch');
   if (conditions) reasons.push(...conditions.breaches.map(({ code }) => code));
@@ -97,10 +100,11 @@ export function evaluateEvidence(policy, leg, { seal, samples, review, quarantin
   return {
     legId: leg.id,
     evidence: {
-      sealDigest: seal?.digest ?? null,
+      sealDigest: seal?.digest ?? unrestoredSeal?.digest ?? null,
       sampleCount: samples.length,
       declaredCount,
       missing,
+      unrestored: unrestored.map((mark) => ({ slot: mark.slot, digest: mark.digest, receivedAt: mark.received_at })),
       declaredManifest,
       actualManifest,
       manifestMatches,

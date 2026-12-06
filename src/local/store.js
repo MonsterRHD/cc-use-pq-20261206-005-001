@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { Problem } from '../wire/fields.js';
-import { SCHEMA, SCHEMA_VERSION } from './schema.js';
+import { MIGRATE_FROM_V1, SCHEMA, SCHEMA_VERSION } from './schema.js';
 
 function busy(error) {
   return error?.code === 'ERR_SQLITE_ERROR' && (error.errcode & 255) === 5;
@@ -34,7 +34,9 @@ export class Ledger {
       this.#db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
       return;
     }
-    if (version !== SCHEMA_VERSION) {
+    if (version === 1) {
+      this.#db.exec(MIGRATE_FROM_V1);
+    } else if (version !== SCHEMA_VERSION) {
       throw new Error('gateway ledger version is unsupported: ' + version);
     }
     const stored = this.#db.prepare('SELECT fingerprint FROM gateway_registry WHERE slot = 1').get();
@@ -46,6 +48,10 @@ export class Ledger {
   close() {
     this.#db.close();
     this.#prepared.clear();
+  }
+
+  checkpoint() {
+    this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   }
 
   #statement(sql) {
@@ -106,11 +112,120 @@ export class Ledger {
     `).all(shipment, leg, fromSlot, throughSlot, limit);
   }
 
-  canonicalSummary(shipment, leg) {
+  knownAt(shipment, leg, slot) {
     return this.#statement(`
-      SELECT COUNT(*) AS count, MAX(slot) AS largest_slot FROM evidence
-      WHERE shipment = ? AND leg = ? AND category = 'canonical' AND slot >= 0
-    `).get(shipment, leg);
+      SELECT digest, source, wire, received_at, declared_count, statement, signature FROM (
+        SELECT digest, 'evidence' AS source, wire, received_at,
+               NULL AS declared_count, NULL AS statement, NULL AS signature
+        FROM evidence
+        WHERE shipment = ? AND leg = ? AND slot = ? AND category = 'canonical'
+        UNION ALL
+        SELECT ref, 'receipt', NULL,
+               json_extract(statement, '$.receivedAt'), json_extract(statement, '$.declaredCount'),
+               statement, signature
+        FROM receipts
+        WHERE shipment = ? AND leg = ? AND slot = ? AND kind = 'intake' AND category = 'canonical'
+      )
+    `).all(shipment, leg, slot, shipment, leg, slot);
+  }
+
+  knownLargestSample(shipment, leg) {
+    return this.#statement(`
+      SELECT slot, digest FROM (
+        SELECT slot, digest FROM evidence
+        WHERE shipment = ? AND leg = ? AND category = 'canonical' AND slot >= 0
+        UNION ALL
+        SELECT slot, ref AS digest FROM receipts
+        WHERE shipment = ? AND leg = ? AND kind = 'intake' AND category = 'canonical' AND slot >= 0
+      ) ORDER BY slot DESC LIMIT 1
+    `).get(shipment, leg, shipment, leg);
+  }
+
+  knownSeal(shipment, leg) {
+    const rows = this.knownAt(shipment, leg, -1);
+    if (!rows.length) return null;
+    const row = rows[0];
+    return {
+      digest: row.digest,
+      count: row.source === 'evidence' ? JSON.parse(row.wire).statement.payload.sampleCount : row.declared_count,
+    };
+  }
+
+  unrestoredIntake(shipment, leg) {
+    return this.#statement(`
+      SELECT r.ref AS digest, r.slot,
+             json_extract(r.statement, '$.receivedAt') AS received_at,
+             json_extract(r.statement, '$.declaredCount') AS declared_count
+      FROM receipts r
+      WHERE r.shipment = ? AND r.leg = ? AND r.kind = 'intake' AND r.category = 'canonical'
+        AND NOT EXISTS (
+          SELECT 1 FROM evidence e
+          WHERE e.shipment = r.shipment AND e.leg = r.leg AND e.digest = r.ref
+        )
+      ORDER BY r.slot
+    `).all(shipment, leg);
+  }
+
+  receiptByRef(shipment, kind, ref) {
+    return this.#statement('SELECT statement, signature FROM receipts WHERE shipment = ? AND kind = ? AND ref = ?')
+      .get(shipment, kind, ref);
+  }
+
+  saveReceipt(shipment, kind, ref, leg, slot, category, statement, signature) {
+    this.#statement(`
+      INSERT INTO receipts (shipment, kind, ref, leg, slot, category, statement, signature)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(shipment, kind, ref, leg, slot, category, statement, signature);
+  }
+
+  latestTakeover() {
+    return this.#statement('SELECT * FROM takeovers ORDER BY generation DESC LIMIT 1').get();
+  }
+
+  takeoverByGeneration(generation) {
+    return this.#statement('SELECT * FROM takeovers WHERE generation = ?').get(generation);
+  }
+
+  takeovers() {
+    return this.#statement('SELECT * FROM takeovers ORDER BY generation').all();
+  }
+
+  saveTakeover(takeover) {
+    this.#statement(`
+      INSERT INTO takeovers (generation, authorized_at, receipt_public_key, ledger_high_water, certificate, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(takeover.generation, takeover.authorizedAt, takeover.receiptPublicKey,
+      takeover.ledgerHighWater, takeover.certificate, takeover.recordedAt);
+  }
+
+  ledgerHighWater() {
+    return this.#statement(`
+      SELECT COALESCE(MAX(mark), 0) AS high_water FROM (
+        SELECT MAX(received_at) AS mark FROM evidence
+        UNION ALL SELECT MAX(recorded_at) FROM reviews
+        UNION ALL SELECT MAX(issued_at) FROM permits
+        UNION ALL SELECT MAX(redeemed_at) FROM redemptions
+        UNION ALL SELECT MAX(at) FROM audit
+      )
+    `).get().high_water;
+  }
+
+  recoveryConflict(shipment, code, receiptDigest) {
+    return this.#statement(`
+      SELECT id FROM recovery_conflicts WHERE shipment = ? AND code = ? AND receipt_digest = ?
+    `).get(shipment, code, receiptDigest);
+  }
+
+  saveRecoveryConflict(shipment, leg, code, receiptDigest, receipt, detail, at) {
+    const result = this.#statement(`
+      INSERT INTO recovery_conflicts (shipment, leg, code, receipt_digest, receipt, detail, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(shipment, leg, code, receiptDigest, receipt, detail, at);
+    return Number(result.lastInsertRowid);
+  }
+
+  recoveryConflicts(shipment) {
+    return this.#statement('SELECT * FROM recovery_conflicts WHERE shipment = ? ORDER BY id').all(shipment);
   }
 
   saveEvidence(envelope, slot, category, at) {
@@ -175,12 +290,18 @@ export class Ledger {
     `).all(shipment, limit);
   }
 
-  savePermit(shipment, permit) {
+  preGenerationPermits(shipment, generation) {
+    return this.#statement(`
+      SELECT * FROM permits WHERE shipment = ? AND issued_generation < ? AND status IN ('active', 'expired')
+    `).all(shipment, generation);
+  }
+
+  savePermit(shipment, permit, generation = 1) {
     this.#statement(`
-      INSERT INTO permits(id, shipment, issue_request, issued_by, destination, ttl_ms, issued_at, expires_at, proof, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+      INSERT INTO permits(id, shipment, issue_request, issued_by, destination, ttl_ms, issued_at, expires_at, proof, status, issued_generation)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
     `).run(permit.id, shipment, permit.requestId, permit.issuedBy, permit.destination, permit.ttlMs,
-      permit.issuedAt, permit.expiresAt, JSON.stringify(permit.proof));
+      permit.issuedAt, permit.expiresAt, JSON.stringify(permit.proof), generation);
     return this.permit(shipment, permit.id);
   }
 

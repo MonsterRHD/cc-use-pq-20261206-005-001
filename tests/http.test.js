@@ -111,8 +111,10 @@ test('two operators racing to consume one online permit cannot both receive a ne
   assert.deepEqual(proof.body.redemption, receipt.redemption);
 });
 
-async function startProcess(configPath, database) {
-  const child = spawn(process.execPath, ['src/main.js', '--config', configPath, '--database', database, '--port', '0'], {
+async function startProcess(configPath, database, keyPath) {
+  const child = spawn(process.execPath, [
+    'src/main.js', '--config', configPath, '--database', database, '--receipt-key', keyPath, '--port', '0',
+  ], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = once(child, 'exit');
@@ -145,8 +147,10 @@ async function startProcess(configPath, database) {
 test('acknowledged out-of-order evidence and a committed revocation survive abrupt server termination', async (t) => {
   const ctx = setup(t);
   const configPath = join(dirname(ctx.database), 'registry.json');
+  const keyPath = join(dirname(ctx.database), 'receipt.key');
   writeFileSync(configPath, JSON.stringify(ctx.config));
-  let running = await startProcess(configPath, ctx.database);
+  writeFileSync(keyPath, ctx.receiptKey);
+  let running = await startProcess(configPath, ctx.database, keyPath);
   t.after(async () => {
     running.child.kill('SIGKILL');
     await running.exited;
@@ -158,7 +162,7 @@ test('acknowledged out-of-order evidence and a committed revocation survive abru
   assert.equal((await accept(samples[2])).status, 201);
   running.child.kill('SIGKILL');
   await running.exited;
-  running = await startProcess(configPath, ctx.database);
+  running = await startProcess(configPath, ctx.database, keyPath);
   const replay = await accept(seal);
   assert.equal(replay.status, 200);
   assert.equal(replay.body.receivedAt, confirmation.body.receivedAt);
@@ -181,7 +185,7 @@ test('acknowledged out-of-order evidence and a committed revocation survive abru
   assert.equal(conflict.status, 202);
   running.child.kill('SIGKILL');
   await running.exited;
-  running = await startProcess(configPath, ctx.database);
+  running = await startProcess(configPath, ctx.database, keyPath);
   const permitPath = shipmentPath + '/permits/' + issue.body.permit.id;
   const result = await post(running.client, permitPath + '/redeem', { requestId: 'process_redeem' }, ctx.auth['arrival-desk']);
   assert.equal(result.status, 409);

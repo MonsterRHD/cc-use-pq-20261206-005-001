@@ -23,9 +23,13 @@ test('statement normalization is portable and signature identity is independent 
   ctx.advance(1_000);
   const replay = ctx.gateway.ingest({ signature: item.signature, statement: body });
   assert.equal(first.digest, createHash('sha256').update(expected).digest('hex'));
-  assert.deepEqual(replay, {
+  const { receipt, ...replayView } = replay;
+  assert.deepEqual(replayView, {
     digest: first.digest, disposition: 'duplicate', originalDisposition: 'accepted', receivedAt: first.receivedAt,
   });
+  assert.equal(receipt.statement.kind, 'intake');
+  assert.equal(receipt.statement.digest, first.digest);
+  assert.deepEqual(receipt, first.receipt);
   assert.equal(ctx.inspect().legs[0].evidence.sampleCount, 1);
   assert.equal(ctx.inspect().legs[0].quarantine, null);
 });

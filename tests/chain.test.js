@@ -129,7 +129,10 @@ test('one independent destination witness is authorized and immutable for a veri
     hasProblem('invalid_input', 400));
   const result = witness(ctx, ctx.west, seal, fields);
   ctx.advance(5_000);
-  assert.deepEqual(witness(ctx, ctx.west, seal, fields), { replayed: true, review: result.review });
+  const replayed = witness(ctx, ctx.west, seal, fields);
+  assert.equal(replayed.replayed, true);
+  assert.deepEqual(replayed.review, result.review);
+  assert.deepEqual(replayed.receipt, result.receipt);
   assert.throws(() => witness(ctx, ctx.west, seal, { ...fields, note: 'Revised' }),
     hasProblem('review_already_recorded', 409));
   assert.deepEqual(ctx.inspect().legs[0].reasons, ['review_hold']);

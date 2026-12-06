@@ -32,7 +32,7 @@ export function reviewView(review) {
   };
 }
 
-export function recordReview(ledger, shipment, legId, operator, payload, now) {
+export function recordReview(ledger, shipment, legId, operator, payload, now, desk) {
   const leg = shipment.legsById.get(legId);
   if (!leg) {
     throw new Problem(404, 'leg_not_found', 'shipment leg was not found');
@@ -45,7 +45,7 @@ export function recordReview(ledger, shipment, legId, operator, payload, now) {
       if (existing.requestId === proposed.requestId && existing.operator === operator.id &&
           existing.sealDigest === proposed.sealDigest && existing.decision === proposed.decision &&
           existing.note === proposed.note) {
-        return { replayed: true, review: existing };
+        return { replayed: true, review: existing, receipt: reviewReceipt(desk, shipment.id, leg.id, existing) };
       }
       conflict('review_already_recorded', 'the witness decision for this leg is immutable');
     }
@@ -73,6 +73,35 @@ export function recordReview(ledger, shipment, legId, operator, payload, now) {
       sealDigest: proposed.sealDigest,
       requestId: proposed.requestId,
     });
-    return { replayed: false, review: reviewView(review) };
+    const receipt = desk.issue('review', {
+      shipmentId: shipment.id,
+      legId: leg.id,
+      requestId: proposed.requestId,
+      operator: operator.id,
+      site: operator.site,
+      sealDigest: proposed.sealDigest,
+      decision: proposed.decision,
+      note: proposed.note,
+      recordedAt: now,
+    });
+    return { replayed: false, review: reviewView(review), receipt };
+  });
+}
+
+function reviewReceipt(desk, shipmentId, legId, view) {
+  const stored = desk.stored(shipmentId, 'review', legId);
+  if (stored) {
+    return stored;
+  }
+  return desk.issue('review', {
+    shipmentId,
+    legId,
+    requestId: view.requestId,
+    operator: view.operator,
+    site: view.site,
+    sealDigest: view.sealDigest,
+    decision: view.decision,
+    note: view.note,
+    recordedAt: view.recordedAt,
   });
 }

@@ -113,6 +113,27 @@ const routeDefinitions = [
     },
   },
   {
+    method: 'POST', pattern: '/v1/takeover', acceptsBody: true,
+    handle(gateway, { auth, body }) {
+      const result = gateway.takeover(auth, body);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'GET', pattern: '/v1/takeover',
+    handle(gateway, { auth }) {
+      return [200, gateway.takeoverChain(auth)];
+    },
+  },
+  {
+    method: 'POST', pattern: shipmentPath + '/recovery', acceptsBody: true,
+    handle(gateway, { auth, params: [shipment], body }) {
+      const result = gateway.presentReceipts(auth, shipment, body);
+      const changed = result.results.some((entry) => entry.disposition !== 'confirmed');
+      return [changed ? 201 : 200, result];
+    },
+  },
+  {
     method: 'POST', pattern: permitPath + '/redeem', acceptsBody: true,
     handle(gateway, { auth, params: [shipment, permit], body }) {
       const result = gateway.redeem(auth, shipment, permit, body);
@@ -153,12 +174,13 @@ const routeDefinitions = [
 
 async function dispatch(gateway, request, response) {
   const { path, query } = target(request.url);
+  const candidates = [];
   for (const route of routeDefinitions) {
     const params = route.match.exec(path)?.slice(1);
-    if (!params) continue;
-    if (request.method !== route.method) {
-      return send(response, 405, { error: 'method_not_allowed' }, { allow: route.method, connection: 'close' });
-    }
+    if (params) candidates.push({ route, params });
+  }
+  for (const { route, params } of candidates) {
+    if (request.method !== route.method) continue;
     const auth = request.headers.authorization;
     const page = route.lower === undefined ? undefined : pagination(query, route.lower, route.upper);
     if (!page && query.size) {
@@ -170,6 +192,10 @@ async function dispatch(gateway, request, response) {
     const body = route.acceptsBody ? await readJson(request) : undefined;
     const [status, result] = route.handle(gateway, { auth, params, page, body });
     return send(response, status, result);
+  }
+  if (candidates.length) {
+    const allow = [...new Set(candidates.map(({ route }) => route.method))].join(', ');
+    return send(response, 405, { error: 'method_not_allowed' }, { allow, connection: 'close' });
   }
   send(response, 404, { error: 'route_not_found' }, { connection: 'close' });
 }

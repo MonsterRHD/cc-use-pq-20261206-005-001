@@ -3,8 +3,9 @@ import {
   base64url, hexDigest, identifier, indexed, integer, list, malformed, Problem, record,
   selection, sha256, timestamp,
 } from './fields.js';
+import { ed25519PublicKey } from './receipt.js';
 
-const capabilities = ['witness', 'issue', 'redeem', 'inspect'];
+const capabilities = ['witness', 'issue', 'redeem', 'inspect', 'recover'];
 const maxLegDurationMs = 31 * 24 * 60 * 60 * 1000;
 const hour = 60 * 60 * 1000;
 
@@ -30,17 +31,20 @@ function policyFields(value) {
 function deviceFields(value) {
   record(value, ['id', 'publicKey'], 'device');
   const id = identifier(value.id, 'device.id');
-  const keyBytes = base64url(value.publicKey, 44, 'device.publicKey');
-  let key;
-  try {
-    key = createPublicKey({ key: keyBytes, format: 'der', type: 'spki' });
-  } catch {
-    malformed('device.publicKey must contain an Ed25519 SPKI key');
-  }
-  if (key.asymmetricKeyType !== 'ed25519' || !key.export({ format: 'der', type: 'spki' }).equals(keyBytes)) {
-    malformed('device.publicKey must contain canonical Ed25519 SPKI');
-  }
-  return { id, publicKey: value.publicKey, key };
+  ed25519PublicKey(value.publicKey, 'device.publicKey');
+  return { id, publicKey: value.publicKey, key: createPublicKey({ key: base64url(value.publicKey, 44, 'device.publicKey'), format: 'der', type: 'spki' }) };
+}
+
+function recoveryFields(value) {
+  record(value, ['receiptPublicKey', 'authorityPublicKey'], 'recovery');
+  ed25519PublicKey(value.receiptPublicKey, 'recovery.receiptPublicKey');
+  ed25519PublicKey(value.authorityPublicKey, 'recovery.authorityPublicKey');
+  return {
+    receiptPublicKey: value.receiptPublicKey,
+    receiptKey: createPublicKey({ key: base64url(value.receiptPublicKey, 44, 'recovery.receiptPublicKey'), format: 'der', type: 'spki' }),
+    authorityPublicKey: value.authorityPublicKey,
+    authorityKey: createPublicKey({ key: base64url(value.authorityPublicKey, 44, 'recovery.authorityPublicKey'), format: 'der', type: 'spki' }),
+  };
 }
 
 function operatorFields(value, sites) {
@@ -114,10 +118,11 @@ function byId(items) {
 }
 
 export function readRegistry(config) {
-  record(config, ['version', 'futureSkewMs', 'maxPermitTtlMs', 'sites', 'devices', 'operators', 'shipments'], 'registry');
+  record(config, ['version', 'futureSkewMs', 'maxPermitTtlMs', 'sites', 'devices', 'operators', 'shipments', 'recovery'], 'registry');
   integer(config.version, 1, 1, 'registry.version');
   const futureSkewMs = integer(config.futureSkewMs, 0, hour, 'futureSkewMs');
   const maxPermitTtlMs = integer(config.maxPermitTtlMs, 1_000, 72 * hour, 'maxPermitTtlMs');
+  const recovery = recoveryFields(config.recovery);
   const siteNames = list(config.sites, 2, 256, 'sites').map((site) => identifier(site, 'site'));
   const sites = new Set(indexed(siteNames, (site) => site, 'sites').keys());
   const deviceList = list(config.devices, 1, 4096, 'devices').map(deviceFields);
@@ -144,6 +149,9 @@ export function readRegistry(config) {
         }
       }
     }
+    if (!operatorList.some((operator) => operator.capabilities.includes('recover') && shipment.sites.has(operator.site))) {
+      malformed('shipment route lacks a recover operator: ' + shipment.id);
+    }
   }
   const fingerprint = sha256(JSON.stringify({
     version: config.version,
@@ -153,8 +161,12 @@ export function readRegistry(config) {
     devices: byId(deviceList).map(({ id, publicKey }) => ({ id, publicKey })),
     operators: byId(operatorList),
     shipments: byId(shipmentList).map(({ id, policy, legs }) => ({ id, policy, legs })),
+    recovery: {
+      receiptPublicKey: recovery.receiptPublicKey,
+      authorityPublicKey: recovery.authorityPublicKey,
+    },
   }));
-  return { futureSkewMs, maxPermitTtlMs, devices, operators, shipments, fingerprint };
+  return { futureSkewMs, maxPermitTtlMs, devices, operators, shipments, sites, recovery, fingerprint };
 }
 
 export function authenticateOperator(registry, header) {
